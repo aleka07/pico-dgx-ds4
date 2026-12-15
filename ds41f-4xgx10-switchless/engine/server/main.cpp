@@ -281,6 +281,7 @@ struct Args {
   std::string seq_list, route_file, props;  // EXPERIMENT (spectf, generate --loop): prompt-lookup drafts
   int route_every = 0, chain_every = 0;
   int step_timeout_s = 120, engram_cache_mib = 4096;
+  bool engram_prefault = false;  // --engram-prefault: commit the whole Engram cache before serving
   int engram_read_batch = 1;  // the fleet file's RANK<r>_ENGRAM_READ_BATCH
   float temp = 0.f, top_p = 1.f;
   int top_k = 0;
@@ -348,6 +349,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--first") a.first = std::atoi(val().c_str());
     else if (s == "--step-timeout") a.step_timeout_s = std::atoi(val().c_str());
     else if (s == "--engram-cache-mib") a.engram_cache_mib = std::atoi(val().c_str());
+    else if (s == "--engram-prefault") a.engram_prefault = true;
     else if (s == "--temp") a.temp = std::atof(val().c_str());
     else if (s == "--seed") a.seed = (uint32_t)std::atoll(val().c_str());
     else if (s == "--ctx") a.ctx = std::atoi(val().c_str());
@@ -533,7 +535,17 @@ uint64_t run_id(const Args& a) {
   if (!a.no_engram) file(a.hashmap), file(a.shard[0]), file(a.shard[1]);
   const int64_t o[] = {a.max_ctx, a.exact, a.spec, a.draft_fp8, a.prefill_rows, a.small_rows, a.snap_every,
                        a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8};
-  return keepfile::fnv(o, sizeof o, h);
+  h = keepfile::fnv(o, sizeof o, h);
+  // Include computation-changing environment settings so switching OEA or exactness invalidates kept KV state.
+  for (const char* k : {"DSGB10_OEA", "DSGB10_WIDE_OEA", "DSGB10_NORM_EXACT", "DSGB10_EXACT_SOLO",
+                        "DSGB10_WIDE_EXACT", "DSGB10_WIDE_EXACT_MT", "DSGB10_GSAMPLE", "DSGB10_GCOUPLE"}) {
+    const char* v = std::getenv(k);
+    const char tag = v ? 1 : 0;
+    h = keepfile::fnv(k, std::strlen(k), h);
+    h = keepfile::fnv(&tag, 1, h);
+    if (v) h = keepfile::fnv(v, std::strlen(v), h);
+  }
+  return h;
 }
 
 // /proc/meminfo's MemAvailable (free pages and the page cache the kernel can reclaim), bytes
@@ -653,7 +665,10 @@ int main(int argc, char** argv) {
     sc.shard[0] = a.shard[0];
     sc.shard[1] = a.shard[1];
     sc.cpu = 9;
+    sc.iowq_avoid = {5, 6, 12, 15};  // the ring proxies (comm::Options::proxy_cpu, the probe ring's), serve's
+                                     // I/O threads (serve.cpp kIoCpu) and the main thread (pin_self below)
     sc.cache_bytes = (size_t)a.engram_cache_mib << 20;
+    sc.prefault_cache = a.engram_prefault;
     sc.read_batch = a.engram_read_batch;  // the fleet file's, for this rank's SSD
     store = std::make_unique<engram::Store>(sc, *emap);
     m.set_engram(emap.get(), store.get());
@@ -728,7 +743,9 @@ int main(int argc, char** argv) {
     size_t dfree = 0, dtotal = 0;
     CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
     const size_t avail = mem_available(), margin = (size_t)(a.session_margin_gib * gib);
-    const size_t cache = a.no_engram ? 0 : (size_t)a.engram_cache_mib << 20;
+    const size_t cache_total = a.no_engram ? 0 : (size_t)a.engram_cache_mib << 20;
+    // a prefaulted cache is already committed, so it is already missing from MemAvailable
+    const size_t cache = (a.no_engram || a.engram_prefault) ? 0 : cache_total;
     const uint64_t mine[3] = {dfree, avail,
                               std::min(dfree > margin ? dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0)};
     uint64_t all[4][3];
@@ -740,7 +757,11 @@ int main(int argc, char** argv) {
       std::printf("session store: %.2f GiB on every rank (at most %.1f; free device / available host memory before "
                   "it, ranks 0-3:", m.state_capacity() / gib, a.session_gib);
       for (const auto& r : all) std::printf(" %.2f / %.2f", r[0] / gib, r[1] / gib);
-      std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", margin / gib, cache / gib);
+      if (a.engram_prefault)
+        std::printf(" GiB, less a margin of %.1f; the Engram cache's %.1f is already resident)\n", margin / gib,
+                    cache_total / gib);
+      else
+        std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", margin / gib, cache / gib);
     }
   }
   ring.barrier();

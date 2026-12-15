@@ -474,7 +474,7 @@ void Model::Impl::state_spill(int h) {
 // Session h back from the disk tier (after its writes), as far as the store has room: pages in order
 // (saved shrinks to what came back), the end snapshot, then window snapshots from the latest down; what
 // does not fit is dropped, as a save that finds no room would. Every block that comes back is checked
-// against its checksum from the way out; every rank logs a mismatch, and rank 0 the time it took.
+// against its checksum from the way out; a mismatch is fatal on any rank, and rank 0 the time it took.
 void Model::Impl::state_unspill(int h) {
   Store& s = store_of();
   const auto it = s.sess.find(h);
@@ -516,11 +516,10 @@ void Model::Impl::state_unspill(int h) {
   size_t bad = 0;
   uint64_t fp = 0;  // the checksums' xor, logged: a check that compared nothing would show as 0
   for (const size_t o : back) bad += *s.disk->sum(o, false) != *s.disk->sum(o, true), fp ^= *s.disk->sum(o, true);
+  // A rank-local cold fallback would leave the other ranks using a different state.
   if (bad)
-    std::printf("state: session %d: ERROR: %zu of %zu blocks read back from the disk differ from what was spilled "
-                "(rank %d)\n", h, bad, back.size(), rank);
-  // a kept session is not continued from a state that is not the one it left: the next start is clean
-  if (bad && ss.kept) die("state: session %d, kept by an earlier run, came back different from the disk (rank %d)", h, rank);
+    die("state: session %d: checksum mismatch in %zu of %zu blocks from %s (rank %d)",
+        h, bad, back.size(), s.disk->path().c_str(), rank);
   ss.kept = false;
   disk_release(s, ss, sp);
   ss.disk = false;
