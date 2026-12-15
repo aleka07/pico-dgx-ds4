@@ -67,6 +67,8 @@ impl Plan {
 
 pub struct SessionTable {
     sessions: HashMap<u64, Session>,
+    /// Refcounted reservations for fork parents that have been planned but not yet submitted.
+    fork_pins: HashMap<u64, usize>,
     next_id: u64,
     clock: u64,
     max_sessions: usize,
@@ -135,7 +137,14 @@ impl SessionTable {
     /// so that a table begun afresh never reuses an earlier one's ids, whose sessions the engine may
     /// still keep.
     pub fn new(max_sessions: usize, max_tokens: usize) -> Self {
-        SessionTable { sessions: HashMap::new(), next_id: (unix_now() << 20).max(1), clock: 0, max_sessions, max_tokens }
+        SessionTable {
+            sessions: HashMap::new(),
+            fork_pins: HashMap::new(),
+            next_id: (unix_now() << 20).max(1),
+            clock: 0,
+            max_sessions,
+            max_tokens,
+        }
     }
 
     /// The table for the next start: the sessions not in a request and used within `max_age_s`,
@@ -252,7 +261,7 @@ impl SessionTable {
         self.next_id = self.next_id.max(next_id).max(got.keys().max().map_or(0, |m| m + 1));
         self.clock = self.clock.max(clock);
         self.sessions = got;
-        let _ = self.evict(0);
+        let _ = self.evict(0, 0);
         Ok(k)
     }
 
@@ -266,13 +275,21 @@ impl SessionTable {
     /// `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine.
     pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
         self.clock += 1;
-        let mut top: Option<(u64, usize)> = None;
+        // Deterministic prefix match: longest shared prefix, then eligible idle in-place
+        // continuation, then most recently used session, then stable session ID.
+        let mut top: Option<(u64, usize, bool, u64)> = None;
         for (&id, s) in &self.sessions {
             let n = common_prefix(text.as_bytes(), s.text.as_bytes());
-            if n > 0 && top.map_or(true, |(_, bn)| n > bn) {
-                top = Some((id, n));
+            if n == 0 {
+                continue;
+            }
+            let in_place = !s.busy && n + PROMPT_SLACK >= s.prompt_len;
+            let key = (n, in_place, s.last_used, id);
+            if top.map_or(true, |(bid, bn, bip, blu)| key > (bn, bip, blu, bid)) {
+                top = Some((id, n, in_place, s.last_used));
             }
         }
+        let top = top.map(|(id, n, _, _)| (id, n));
         let best = top.filter(|&(_, n)| n >= MIN_SHARED);
         let (mut plan, cut) = match best {
             None => (Plan { session_id: self.new_id(), base_session_id: 0, reused: 0, ids: Vec::new(), matched: 0, shared: 0, common: 0 }, 0),
@@ -314,6 +331,12 @@ impl SessionTable {
             plan.common = s.iter().zip(&plan.ids).take_while(|(a, b)| a == b).count();
         }
         let clock = self.clock;
+        if plan.base_session_id != 0 {
+            if let Some(base) = self.sessions.get_mut(&plan.base_session_id) {
+                base.last_used = clock;
+            }
+            *self.fork_pins.entry(plan.base_session_id).or_insert(0) += 1;
+        }
         let s = self.sessions.entry(plan.session_id).or_insert_with(|| Session {
             text: String::new(),
             ids: Vec::new(),
@@ -326,13 +349,28 @@ impl SessionTable {
         s.busy = true;
         s.last_used = clock;
         s.t_used = unix_now();
-        let released = self.evict(plan.session_id);
+        let released = self.evict(plan.session_id, plan.base_session_id);
         (plan, released)
     }
 
+    /// Release one fork-parent reservation once the child request has been submitted or abandoned.
+    pub fn unpin_fork(&mut self, base_session_id: u64) -> Vec<u64> {
+        if base_session_id != 0 {
+            if let Some(n) = self.fork_pins.get_mut(&base_session_id) {
+                if *n <= 1 {
+                    self.fork_pins.remove(&base_session_id);
+                } else {
+                    *n -= 1;
+                }
+            }
+        }
+        self.evict(0, 0)
+    }
+
     /// Record what the session holds after a request: the prompt and the generated ids.
-    pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) {
-        let Some(s) = self.sessions.get_mut(&session_id) else { return };
+    /// Enforces table limits after storing the new tokens and returns any evicted session ids.
+    pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) -> Vec<u64> {
+        let Some(s) = self.sessions.get_mut(&session_id) else { return Vec::new() };
         let gen_bytes = tok.decode_bytes(generated);
         let mut text = prompt_text.to_string();
         let mut ids = prompt_ids.to_vec();
@@ -353,6 +391,7 @@ impl SessionTable {
         s.ends = ends;
         s.prompt_len = prompt_text.len();
         s.busy = false;
+        self.evict(session_id, 0)
     }
 
     /// The request failed: forget the session (the engine's copy is in an unknown state; the
@@ -362,14 +401,20 @@ impl SessionTable {
     }
 
     /// Drop least recently used idle sessions over the limits; returns their ids.
-    fn evict(&mut self, keep: u64) -> Vec<u64> {
+    /// Protects `keep` (the newly planned session), `base` (its fork parent), and any pinned fork parents.
+    fn evict(&mut self, keep: u64, base: u64) -> Vec<u64> {
         let mut out = Vec::new();
         loop {
             let total: usize = self.sessions.values().map(|s| s.ids.len()).sum();
             if self.sessions.len() <= self.max_sessions && total <= self.max_tokens {
                 return out;
             }
-            let victim = self.sessions.iter().filter(|(&id, s)| id != keep && !s.busy).min_by_key(|(_, s)| s.last_used).map(|(&id, _)| id);
+            let victim = self
+                .sessions
+                .iter()
+                .filter(|(&id, s)| id != keep && id != base && !s.busy && !self.fork_pins.contains_key(&id))
+                .min_by_key(|(&id, s)| (s.last_used, id))
+                .map(|(&id, _)| id);
             match victim {
                 Some(id) => {
                     self.sessions.remove(&id);
@@ -383,6 +428,10 @@ impl SessionTable {
     pub fn len(&self) -> usize {
         self.sessions.len()
     }
+
+    pub fn total_tokens(&self) -> usize {
+        self.sessions.values().map(|s| s.ids.len()).sum()
+    }
 }
 
 #[cfg(test)]
@@ -390,6 +439,46 @@ mod tests {
     use super::*;
 
     const TOKENIZER: &str = "/data/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8/tokenizer.json";
+
+    #[test]
+    fn evict_protects_fork_base_at_capacity() {
+        let mut t = SessionTable::new(3, 1000);
+        for id in 1..=3u64 {
+            t.sessions.insert(
+                id,
+                Session {
+                    text: format!("session-{id}"),
+                    ids: vec![1, 2, 3],
+                    ends: vec![1, 2, 3],
+                    prompt_len: 3,
+                    busy: false,
+                    last_used: id, // id=1 is the oldest
+                    t_used: 0,
+                },
+            );
+        }
+        // Forking from the oldest session (id=1) into new session id=4 must evict id=2, never id=1.
+        t.sessions.insert(
+            4,
+            Session { text: String::new(), ids: Vec::new(), ends: Vec::new(), prompt_len: 0, busy: true, last_used: 4, t_used: 0 },
+        );
+        let released = t.evict(4, 1);
+        assert_eq!(released, vec![2], "oldest unprotected victim is evicted, fork base is preserved");
+        assert!(t.sessions.contains_key(&1), "fork base must remain in table");
+        assert!(t.sessions.contains_key(&4), "new session must remain in table");
+
+        // Concurrent fork pin must also protect session 1 during a later unrelated eviction.
+        *t.fork_pins.entry(1).or_insert(0) += 1;
+        t.sessions.insert(
+            5,
+            Session { text: String::new(), ids: Vec::new(), ends: Vec::new(), prompt_len: 0, busy: true, last_used: 5, t_used: 0 },
+        );
+        let released2 = t.evict(5, 0);
+        assert_eq!(released2, vec![3], "pinned fork parent must not be evicted by concurrent plan");
+        assert!(t.sessions.contains_key(&1));
+        let released3 = t.unpin_fork(1);
+        assert!(released3.is_empty());
+    }
 
     #[test]
     fn reuses_the_models_own_ids() {

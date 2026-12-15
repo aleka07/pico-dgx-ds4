@@ -7,7 +7,7 @@ const DEFAULT_TOKENIZER: &str = "/data/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8
 fn usage() -> ! {
     eprintln!(
         "usage:
-  dsfront serve [options]                             the OpenAI-compatible server
+  dsfront serve [options]                             the OpenAI- and Anthropic-compatible server
       --listen ADDR             127.0.0.1:18890; repeat it for more (loopback or specific addresses;
                                 never 0.0.0.0 or ::)
       --engine-socket PATH      /tmp/dsgb10-engine.sock
@@ -142,6 +142,8 @@ fn serve(args: &[String]) {
         max_image_rows: max_image_rows(args),
         max_body_bytes: max_body_bytes(args),
         max_image_rows_in_flight: max_image_rows_in_flight(args),
+        table_max_sessions: parse_opt(args, "--table-sessions", 512usize).max(1),
+        table_max_tokens: parse_opt(args, "--table-tokens", 16usize << 20).max(1),
     };
     let admin = opt(args, "--admin-socket");
     let table = opt(args, "--table-file").map(std::path::PathBuf::from);
@@ -151,6 +153,14 @@ fn serve(args: &[String]) {
     runtime().block_on(async move {
         let engine = dsfront::engine::EngineClient::start(socket.into());
         let app = App::new(cfg, tok, engine);
+        // Bind all listeners before loading the saved session table so a bind failure never touches it.
+        let mut listeners = Vec::new();
+        for a in &listen {
+            listeners.push(tokio::net::TcpListener::bind(a).await.unwrap_or_else(|e| {
+                eprintln!("cannot listen on {a}: {e}");
+                std::process::exit(1)
+            }));
+        }
         if let Some(t) = &table {
             eprintln!("{}", app.load_sessions(t, table_age_s));
         }
@@ -163,14 +173,6 @@ fn serve(args: &[String]) {
                     std::process::exit(1);
                 }
             });
-        }
-        // every address bound before any is served: one that cannot be bound stops the start
-        let mut listeners = Vec::new();
-        for a in &listen {
-            listeners.push(tokio::net::TcpListener::bind(a).await.unwrap_or_else(|e| {
-                eprintln!("cannot listen on {a}: {e}");
-                std::process::exit(1)
-            }));
         }
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let gate = app.gate.clone();
@@ -192,7 +194,9 @@ fn serve(args: &[String]) {
             let shutdown = async move {
                 let _ = stop.wait_for(|s| *s).await;
             };
-            servers.spawn(std::future::IntoFuture::into_future(axum::serve(l, routes.clone()).with_graceful_shutdown(shutdown)));
+            // with the peer's address: the Anthropic route keeps a client's remembered tool calls to it
+            let service = routes.clone().into_make_service_with_connect_info::<std::net::SocketAddr>();
+            servers.spawn(std::future::IntoFuture::into_future(axum::serve(l, service).with_graceful_shutdown(shutdown)));
         }
         while let Some(r) = servers.join_next().await {
             r.expect("server task").expect("server");
